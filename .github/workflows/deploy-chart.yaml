@@ -2,7 +2,7 @@ on:
   workflow_call:
     inputs:
       image_name:
-        description: Key under `images:` in the app's values.yaml
+        description: Key under `images:` in the app's values
         required: true
         type: string
       tag:
@@ -12,6 +12,11 @@ on:
         description: App folder in the argocd repo, e.g. apps/kbbi
         required: true
         type: string
+      env:
+        description: Target environment, e.g. staging. Leave empty to use the app's base values
+        required: false
+        type: string
+        default: ""
 
 jobs:
   deploy:
@@ -20,6 +25,7 @@ jobs:
       APP_PATH: ${{ inputs.path }}
       IMAGE: ${{ inputs.image_name }}
       TAG: ${{ inputs.tag }}
+      ENV_NAME: ${{ inputs.env }}
     steps:
       - name: Checkout ArgoCD Repo
         uses: actions/checkout@v4
@@ -31,21 +37,21 @@ jobs:
         uses: azure/setup-helm@v4
 
       - name: Update Image Tag
-        run: bash scripts/set-image.sh "$APP_PATH" "$IMAGE" "$TAG"
+        run: bash scripts/set-image.sh "$APP_PATH" "$IMAGE" "$TAG" ${ENV_NAME:+"$ENV_NAME"}
 
       - name: Render Chart
-        run: |
-          release=$(basename "$APP_PATH")
-          helm template "$release" charts/app --namespace "$release" -f "$APP_PATH/values.yaml" > /dev/null
+        run: bash scripts/render-app.sh "$APP_PATH" ${ENV_NAME:+"$ENV_NAME"} > /dev/null
 
       - name: Commit
         id: commit_step
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add "$APP_PATH/values.yaml"
+          git add "$APP_PATH"
+          env_label=""
+          [[ -n "$ENV_NAME" ]] && env_label=" [$ENV_NAME]"
           if ! git diff --cached --quiet; then
-            git commit -m "deploy($APP_PATH): update $IMAGE to $TAG"
+            git commit -m "deploy($APP_PATH): update $IMAGE to $TAG$env_label"
             echo "committed=true" >> $GITHUB_OUTPUT
           else
             echo "committed=false" >> $GITHUB_OUTPUT
