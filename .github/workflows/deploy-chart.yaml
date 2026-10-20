@@ -1,0 +1,59 @@
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: Key under `images:` in the app's values.yaml
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+      path:
+        description: App folder in the argocd repo, e.g. apps/kbbi
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      APP_PATH: ${{ inputs.path }}
+      IMAGE: ${{ inputs.image_name }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout ArgoCD Repo
+        uses: actions/checkout@v4
+        with:
+          repository: raf555/argocd
+          token: ${{ secrets.DEPLOYMENT_TOKEN }}
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Update Image Tag
+        run: bash scripts/set-image.sh "$APP_PATH" "$IMAGE" "$TAG"
+
+      - name: Render Chart
+        run: |
+          release=$(basename "$APP_PATH")
+          helm template "$release" charts/app --namespace "$release" -f "$APP_PATH/values.yaml" > /dev/null
+
+      - name: Commit
+        id: commit_step
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add "$APP_PATH/values.yaml"
+          if ! git diff --cached --quiet; then
+            git commit -m "deploy($APP_PATH): update $IMAGE to $TAG"
+            echo "committed=true" >> $GITHUB_OUTPUT
+          else
+            echo "committed=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Push
+        if: steps.commit_step.outputs.committed == 'true'
+        uses: cutlerydrawer/action-git-try-push@v2
+        with:
+          branch: main
+          tries: 10
