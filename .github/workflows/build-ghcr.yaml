@@ -38,6 +38,34 @@ jobs:
           echo "$TAGS" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # RUN --mount=type=cache contents are lost when the runner exits, so they
+      # are carried between runs through the Actions cache.
+      - name: Check for cache mounts
+        id: mounts
+        run: |
+          if grep -q -- '--mount=type=cache' Dockerfile; then
+            echo "found=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Restore cache mounts
+        if: steps.mounts.outputs.found == 'true'
+        id: mount-cache
+        uses: actions/cache@v4
+        with:
+          path: cache-mount
+          key: buildkit-mounts-${{ inputs.image_name }}-${{ github.sha }}
+          restore-keys: buildkit-mounts-${{ inputs.image_name }}-
+
+      - name: Inject cache mounts into BuildKit
+        if: steps.mounts.outputs.found == 'true'
+        uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          cache-dir: cache-mount
+          skip-extraction: ${{ steps.mount-cache.outputs.cache-hit }}
+
       - name: Build and Push
         uses: docker/build-push-action@v5
         with:
@@ -46,3 +74,5 @@ jobs:
           build-args: |
             VERSION=${{ inputs.tag }}
           tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha,scope=${{ inputs.image_name }}
+          cache-to: type=gha,scope=${{ inputs.image_name }},mode=max
