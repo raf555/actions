@@ -7,6 +7,28 @@ on:
       tag:
         required: true
         type: string
+      # Set go_main to build with the shared Go Dockerfile below instead of the
+      # repo's own. The first package becomes /app/main, any others are named
+      # after their directory, and public/ is copied when the repo has one.
+      go_main:
+        description: "Space-separated packages, e.g. ./cmd/server ./cmd/worker"
+        required: false
+        type: string
+        default: ""
+      go_version_var:
+        description: "Variable set to the tag with -X (default: <module>/internal/version.Version)"
+        required: false
+        type: string
+        default: ""
+      go_runtime_image:
+        required: false
+        type: string
+        default: "gcr.io/distroless/static-debian12"
+      go_minify_public:
+        description: "Minify the HTML, CSS and JS under public/"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -38,6 +60,68 @@ jobs:
           echo "$TAGS" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
+      # Dependencies compile in their own layer, keyed only on go.mod, go.sum and
+      # the imported packages, so the layer cache keeps them across releases.
+      # ARG VERSION sits right before the last build so a new tag doesn't
+      # invalidate the layers above it.
+      - name: Write shared Go Dockerfile
+        if: inputs.go_main != ''
+        id: go
+        run: |
+          cat > "$RUNNER_TEMP/go.Dockerfile" <<'EOF'
+          ARG GO_VERSION
+          ARG RUNTIME_IMAGE
+          ARG MINIFY_PUBLIC=false
+
+          FROM golang:${GO_VERSION} AS base
+          WORKDIR /app
+          COPY go.mod go.sum ./
+          RUN go mod download && go mod verify
+
+          FROM base AS deps-list
+          ARG MAIN
+          COPY . .
+          RUN CGO_ENABLED=0 go list -deps -f '{{if not (and .Module .Module.Main)}}{{.ImportPath}}{{end}}' ${MAIN} > /deps.txt
+
+          FROM base AS deps
+          COPY --from=deps-list /deps.txt /deps.txt
+          RUN CGO_ENABLED=0 go build $(cat /deps.txt)
+
+          FROM deps AS build
+          ARG MAIN
+          COPY . .
+          RUN mkdir -p /out && if [ -d public ]; then cp -r public /out/public; fi
+          ARG VERSION=latest
+          ARG VERSION_VAR
+          RUN out=main; for pkg in ${MAIN}; do \
+                [ "$out" = main ] || out=$(basename "$pkg"); \
+                CGO_ENABLED=0 go build -ldflags "-s -w -X ${VERSION_VAR:-$(go list -m)/internal/version.Version}=${VERSION}" -o "/out/$out" "$pkg" || exit 1; \
+                out=next; \
+              done
+
+          FROM node:22-alpine AS public-true
+          RUN npm install --global html-minifier-terser@7.2.0 clean-css-cli terser
+          COPY --from=build /out/ /out/
+          WORKDIR /out
+          RUN [ ! -d public ] || { \
+                find public -type f -name '*.html' -exec sh -c 'html-minifier-terser "$1" --collapse-whitespace --minify-css --minify-js --remove-comments --remove-redundant-attributes --remove-script-type-attributes --use-short-doctype --output "$1.min" && mv "$1.min" "$1"' _ {} \; && \
+                find public -type f -name '*.css' -exec sh -c 'cleancss --output "$1.min" "$1" && mv "$1.min" "$1"' _ {} \; && \
+                find public -type f -name '*.js' -exec sh -c 'terser "$1" --compress --mangle --output "$1.min" && mv "$1.min" "$1"' _ {} \; ; \
+              }
+
+          FROM build AS public-false
+
+          # BuildKit only builds the stage picked here, so the node stage is skipped unless minifying
+          FROM public-${MINIFY_PUBLIC} AS public
+
+          FROM ${RUNTIME_IMAGE}
+          WORKDIR /app
+          COPY --from=public /out/ ./
+          ENTRYPOINT ["./main"]
+          EOF
+          echo "file=$RUNNER_TEMP/go.Dockerfile" >> $GITHUB_OUTPUT
+          echo "go_version=$(sed -nE 's/^go ([0-9]+\.[0-9]+).*/\1/p' go.mod)" >> $GITHUB_OUTPUT
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -48,9 +132,15 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
+          file: ${{ steps.go.outputs.file }}
           push: true
           build-args: |
             VERSION=${{ inputs.tag }}
+            GO_VERSION=${{ steps.go.outputs.go_version }}
+            MAIN=${{ inputs.go_main }}
+            VERSION_VAR=${{ inputs.go_version_var }}
+            RUNTIME_IMAGE=${{ inputs.go_runtime_image }}
+            MINIFY_PUBLIC=${{ inputs.go_minify_public }}
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}-buildcache:latest
           cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}-buildcache:latest,mode=max,image-manifest=true,oci-mediatypes=true
