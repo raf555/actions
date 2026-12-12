@@ -9,7 +9,7 @@ on:
         type: string
       # Set go_main to build with the shared Go Dockerfile below instead of the
       # repo's own. The first package becomes /app/main, any others are named
-      # after their directory, and public/ is copied when the repo has one.
+      # after their directory, and the go_assets paths that exist are copied.
       go_main:
         description: "Space-separated packages, e.g. ./cmd/server ./cmd/worker"
         required: false
@@ -24,8 +24,13 @@ on:
         required: false
         type: string
         default: "gcr.io/distroless/static-debian12"
-      go_minify_public:
-        description: "Minify the HTML, CSS and JS under public/"
+      go_assets:
+        description: "Space-separated files or directories copied into /app at the same path"
+        required: false
+        type: string
+        default: "public"
+      go_minify_assets:
+        description: "Minify the HTML, CSS and JS in go_assets"
         required: false
         type: boolean
         default: false
@@ -71,17 +76,27 @@ jobs:
           cat > "$RUNNER_TEMP/go.Dockerfile" <<'EOF'
           ARG GO_VERSION
           ARG RUNTIME_IMAGE
-          ARG MINIFY_PUBLIC=false
+          ARG MINIFY_ASSETS=false
+
+          # go.mod, go.sum and any local replace targets: everything module
+          # download needs, without the rest of the source
+          FROM golang:${GO_VERSION} AS mod
+          WORKDIR /src
+          COPY . .
+          RUN mkdir -p /mod && cp go.mod go.sum /mod/ && \
+              for d in $(sed -nE 's/.*=>[[:space:]]*(\.\/[^[:space:]]+).*/\1/p' go.mod); do \
+                mkdir -p "/mod/$d" && cp -r "$d/." "/mod/$d/" || exit 1; \
+              done
 
           FROM golang:${GO_VERSION} AS base
           WORKDIR /app
-          COPY go.mod go.sum ./
+          COPY --from=mod /mod/ ./
           RUN go mod download && go mod verify
 
           FROM base AS deps-list
           ARG MAIN
           COPY . .
-          RUN CGO_ENABLED=0 go list -deps -f '{{if not (and .Module .Module.Main)}}{{.ImportPath}}{{end}}' ${MAIN} > /deps.txt
+          RUN CGO_ENABLED=0 go list -deps -f '{{if not (or (eq .ImportPath "command-line-arguments") (and .Module .Module.Main))}}{{.ImportPath}}{{end}}' ${MAIN} > /deps.txt
 
           FROM base AS deps
           COPY --from=deps-list /deps.txt /deps.txt
@@ -89,8 +104,11 @@ jobs:
 
           FROM deps AS build
           ARG MAIN
+          ARG ASSETS
           COPY . .
-          RUN mkdir -p /out && if [ -d public ]; then cp -r public /out/public; fi
+          RUN mkdir -p /out && for a in ${ASSETS}; do \
+                if [ -e "$a" ]; then mkdir -p "/out/$(dirname "$a")" && cp -r "$a" "/out/$a" || exit 1; fi; \
+              done
           ARG VERSION=latest
           ARG VERSION_VAR
           RUN out=main; for pkg in ${MAIN}; do \
@@ -99,24 +117,22 @@ jobs:
                 out=next; \
               done
 
-          FROM node:22-alpine AS public-true
+          FROM node:22-alpine AS assets-true
           RUN npm install --global html-minifier-terser@7.2.0 clean-css-cli terser
           COPY --from=build /out/ /out/
           WORKDIR /out
-          RUN [ ! -d public ] || { \
-                find public -type f -name '*.html' -exec sh -c 'html-minifier-terser "$1" --collapse-whitespace --minify-css --minify-js --remove-comments --remove-redundant-attributes --remove-script-type-attributes --use-short-doctype --output "$1.min" && mv "$1.min" "$1"' _ {} \; && \
-                find public -type f -name '*.css' -exec sh -c 'cleancss --output "$1.min" "$1" && mv "$1.min" "$1"' _ {} \; && \
-                find public -type f -name '*.js' -exec sh -c 'terser "$1" --compress --mangle --output "$1.min" && mv "$1.min" "$1"' _ {} \; ; \
-              }
+          RUN find . -type f -name '*.html' -exec sh -c 'html-minifier-terser "$1" --collapse-whitespace --minify-css --minify-js --remove-comments --remove-redundant-attributes --remove-script-type-attributes --use-short-doctype --output "$1.min" && mv "$1.min" "$1"' _ {} \; && \
+              find . -type f -name '*.css' -exec sh -c 'cleancss --output "$1.min" "$1" && mv "$1.min" "$1"' _ {} \; && \
+              find . -type f -name '*.js' -exec sh -c 'terser "$1" --compress --mangle --output "$1.min" && mv "$1.min" "$1"' _ {} \;
 
-          FROM build AS public-false
+          FROM build AS assets-false
 
           # BuildKit only builds the stage picked here, so the node stage is skipped unless minifying
-          FROM public-${MINIFY_PUBLIC} AS public
+          FROM assets-${MINIFY_ASSETS} AS assets
 
           FROM ${RUNTIME_IMAGE}
           WORKDIR /app
-          COPY --from=public /out/ ./
+          COPY --from=assets /out/ ./
           ENTRYPOINT ["./main"]
           EOF
           echo "file=$RUNNER_TEMP/go.Dockerfile" >> $GITHUB_OUTPUT
@@ -140,7 +156,8 @@ jobs:
             MAIN=${{ inputs.go_main }}
             VERSION_VAR=${{ inputs.go_version_var }}
             RUNTIME_IMAGE=${{ inputs.go_runtime_image }}
-            MINIFY_PUBLIC=${{ inputs.go_minify_public }}
+            ASSETS=${{ inputs.go_assets }}
+            MINIFY_ASSETS=${{ inputs.go_minify_assets }}
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}-buildcache:latest
           cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}-buildcache:latest,mode=max,image-manifest=true,oci-mediatypes=true
