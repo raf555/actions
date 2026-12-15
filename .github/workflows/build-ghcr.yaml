@@ -34,6 +34,11 @@ on:
         required: false
         type: boolean
         default: false
+      web_dir:
+        description: "A Vite web app to build with Node and copy into the image as <web_dir>/dist, e.g. web. It needs package.json and package-lock.json there, and an npm run build script that writes dist."
+        required: false
+        type: string
+        default: ""
 
 jobs:
   build:
@@ -77,6 +82,7 @@ jobs:
           ARG GO_VERSION
           ARG RUNTIME_IMAGE
           ARG MINIFY_ASSETS=false
+          ARG HAS_WEB=false
 
           # go.mod, go.sum and any local replace targets: everything module
           # download needs, without the rest of the source
@@ -130,9 +136,24 @@ jobs:
           # BuildKit only builds the stage picked here, so the node stage is skipped unless minifying
           FROM assets-${MINIFY_ASSETS} AS assets
 
+          # The web app builds in its own stage, which BuildKit skips unless web_dir is set, so a Go-only image pays nothing.
+          FROM node:22-alpine AS web-true
+          ARG WEB_DIR
+          WORKDIR /src
+          COPY ${WEB_DIR}/package.json ${WEB_DIR}/package-lock.json ./
+          RUN npm ci
+          COPY ${WEB_DIR}/ ./
+          RUN npm run build && mkdir -p /out/${WEB_DIR} && mv dist /out/${WEB_DIR}/dist
+
+          FROM busybox AS web-false
+          RUN mkdir /out
+
+          FROM web-${HAS_WEB} AS web
+
           FROM ${RUNTIME_IMAGE}
           WORKDIR /app
           COPY --from=assets /out/ ./
+          COPY --from=web /out/ ./
           ENTRYPOINT ["./main"]
           EOF
           echo "file=$RUNNER_TEMP/go.Dockerfile" >> $GITHUB_OUTPUT
@@ -158,6 +179,8 @@ jobs:
             RUNTIME_IMAGE=${{ inputs.go_runtime_image }}
             ASSETS=${{ inputs.go_assets }}
             MINIFY_ASSETS=${{ inputs.go_minify_assets }}
+            WEB_DIR=${{ inputs.web_dir }}
+            HAS_WEB=${{ inputs.web_dir != '' }}
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}-buildcache:latest
           cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}-buildcache:latest,mode=max,image-manifest=true,oci-mediatypes=true
