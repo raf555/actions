@@ -2,7 +2,7 @@ on:
   workflow_call:
     inputs:
       image_name:
-        description: Key under `images:` in the app's values
+        description: Space-separated keys under `images:` in the app's values, all set to tag in one commit
         required: true
         type: string
       tag:
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       APP_PATH: ${{ inputs.path }}
-      IMAGE: ${{ inputs.image_name }}
+      IMAGES: ${{ inputs.image_name }}
       TAG: ${{ inputs.tag }}
       ENV_NAME: ${{ inputs.env }}
     steps:
@@ -36,30 +36,70 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@v4
 
-      - name: Update Image Tag
-        run: bash scripts/set-image.sh "$APP_PATH" "$IMAGE" "$TAG" ${ENV_NAME:+"$ENV_NAME"}
-
-      - name: Render Chart
-        run: bash scripts/render-app.sh "$APP_PATH" ${ENV_NAME:+"$ENV_NAME"} > /dev/null
-
-      - name: Commit
-        id: commit_step
+      # Commits go through the GraphQL API so GitHub signs them (shows as Verified).
+      # Each attempt rebuilds the change on the latest main; expectedHeadOid rejects
+      # the commit if main moved in between, and we retry.
+      - name: Update Image Tags and Commit
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOYMENT_TOKEN }}
         run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git add "$APP_PATH"
+          read -r -d '' -a images <<<"$IMAGES" || true
+          if [[ ${#images[@]} -eq 0 ]]; then
+            echo "error: image_name is empty" >&2
+            exit 1
+          fi
+          image_list=$(printf ', %s' "${images[@]}")
+
           env_label=""
           [[ -n "$ENV_NAME" ]] && env_label=" [$ENV_NAME]"
-          if ! git diff --cached --quiet; then
-            git commit -m "deploy($APP_PATH): update $IMAGE to $TAG$env_label"
-            echo "committed=true" >> $GITHUB_OUTPUT
-          else
-            echo "committed=false" >> $GITHUB_OUTPUT
-          fi
+          msg="deploy($APP_PATH): update ${image_list:2} to $TAG$env_label"
+          query='mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }'
+          payload="$RUNNER_TEMP/commit.json"
 
-      - name: Push
-        if: steps.commit_step.outputs.committed == 'true'
-        uses: cutlerydrawer/action-git-try-push@v2
-        with:
-          branch: main
-          tries: 10
+          for attempt in $(seq 1 10); do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+
+            for image in "${images[@]}"; do
+              bash scripts/set-image.sh "$APP_PATH" "$image" "$TAG" ${ENV_NAME:+"$ENV_NAME"}
+            done
+            bash scripts/render-app.sh "$APP_PATH" ${ENV_NAME:+"$ENV_NAME"} > /dev/null
+
+            git add -A "$APP_PATH"
+            if git diff --cached --quiet; then
+              echo "No changes to deploy"
+              exit 0
+            fi
+
+            additions='[]'
+            while IFS= read -r -d '' f; do
+              additions=$(jq -c --arg p "$f" --rawfile c <(base64 -w0 "$f") '. + [{path: $p, contents: $c}]' <<<"$additions")
+            done < <(git diff --cached --name-only --diff-filter=d -z)
+
+            deletions='[]'
+            while IFS= read -r -d '' f; do
+              deletions=$(jq -c --arg p "$f" '. + [{path: $p}]' <<<"$deletions")
+            done < <(git diff --cached --name-only --diff-filter=D -z)
+
+            jq -n \
+              --arg q "$query" \
+              --arg head "$(git rev-parse HEAD)" \
+              --arg msg "$msg" \
+              --argjson add "$additions" \
+              --argjson del "$deletions" \
+              '{query: $q, variables: {input: {
+                branch: {repositoryNameWithOwner: "raf555/argocd", branchName: "main"},
+                expectedHeadOid: $head,
+                message: {headline: $msg},
+                fileChanges: {additions: $add, deletions: $del}
+              }}}' > "$payload"
+
+            if gh api graphql --input "$payload" --jq '.data.createCommitOnBranch.commit.url'; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed, retrying"
+            sleep $((attempt * 2))
+          done
+
+          echo "Failed to commit after 10 attempts"
+          exit 1

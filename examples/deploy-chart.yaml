@@ -7,7 +7,7 @@ jobs:
   call-deploy:
     uses: raf555/actions/.github/workflows/deploy-chart.yaml@init
     with:
-      image_name: kbbi          # key under `images:` in apps/kbbi/values.yaml
+      image_name: kbbi          # key under `images:` in apps/kbbi/values.yaml; separate several with spaces
       tag: ${{ github.ref_name }}
       path: 'apps/kbbi'
     secrets: inherit
